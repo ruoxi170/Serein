@@ -31,13 +31,11 @@ class Recall:
     def run(self, text, *, mode="surface", limit=5, with_evidence=False, method="lexical", min_cosine=None,
             topic=None, intent="direct", exclude_ids=(), delivered_ids=(), use_passages=None,
             body_char_limit=1200, delivered_menu_keys=(), recall_ablation='normal', deadline_at=None,
-            user_utterance=False, surface_only=False):
+            user_utterance=False, surface_only=False, ignore_query_routes=False):
         if recall_ablation not in ('normal','without_cues','without_embedding'):
             raise ValueError('Unsupported recall ablation')
         if method not in {"lexical", "semantic"} or not 1 <= limit <= 100:
             raise ValueError("Invalid recall method or limit")
-        from .lifecycle import reconcile_deleted
-        reconcile_deleted(self.settings)
         if surface_only and (mode != "lookup" or method != "lexical"):
             raise ValueError("surface_only is reserved for lexical lookup")
         query = Query(text, topic, intent, mode, tuple(exclude_ids), tuple(delivered_ids), user_utterance)
@@ -80,6 +78,8 @@ class Recall:
             if domains is not None:
                 self.policy=replace(self.policy,domains={**self.policy.domains,**domains})
             decision = route_query(self.policy.routing_file, options["query_embedding"],data=published)
+            if ignore_query_routes:
+                decision = {"action":"recall","reason":"route_bypassed","route":"","score":None,"margin":None,"scores":decision.get("scores",[]),"generation":decision.get("generation")}
             from ..deployment import identity
             names = identity(self.settings.database)
             gate = load_gate(self.policy.germany_policy_file, names['user_name'], names['ai_name'])
@@ -189,8 +189,6 @@ class Recall:
                 "status": "matched" if result["selected_refs"] else "no_match"}
 
     def find_arc(self, text, limit=5):
-        from .lifecycle import reconcile_deleted
-        reconcile_deleted(self.settings)
         keywords = list(dict.fromkeys(text.split()))
         matches, ranks = {}, Counter()
         match_mode = 'all_terms'

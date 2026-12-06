@@ -118,8 +118,7 @@ class Store:
                manual_surface=True, metadata=None, revision=1, created_at=None,
                updated_at=None):
         timestamp = now()
-        # Reserve the writer before checking identity against a read snapshot.
-        with self.transaction(immediate=True):
+        with self.transaction():
             if self.read(document_id) or self.conn.execute(
                 "SELECT 1 FROM deletions WHERE document_id=?", (document_id,)
             ).fetchone():
@@ -171,9 +170,7 @@ class Store:
         return self.read(document_id)
 
     def set_lifecycle(self, document_id, lifecycle):
-        # Claim the write transaction before reading: a concurrent index poll
-        # can otherwise commit between this read and UPDATE (BUSY_SNAPSHOT).
-        with self.transaction(immediate=True):
+        with self.transaction():
             row = self.read(document_id)
             if row is None:
                 raise KeyError(document_id)

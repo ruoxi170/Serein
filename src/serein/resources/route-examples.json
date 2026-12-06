@@ -96,7 +96,7 @@
       "label": "明确回望",
       "action": "recall",
       "enabled": true,
-      "threshold": null,
+      "threshold": 0.5,
       "examples": [
         "上回我们给那份图书馆计划定了哪一天？",
         "之前挑选地图集时，我们最后选的是哪一本？"

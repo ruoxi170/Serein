@@ -230,6 +230,19 @@ def normalize_event_track_message_output(
     if len(assignments) != len(expected_ids):
         raise ValueError(f"Track Router omitted source_message_ids={expected_ids[len(assignments):]}")
 
+    # 同一轮里 assistant 必须跟着 user 的主轨；它自己的原主轨降为关联，
+    # 否则一问一答会被分到两条事件里，变成只剩半句的碎片。
+    last_user_ref = None
+    for index, item in enumerate(assignments):
+        role = messages[index].get('role') if index < len(messages) else None
+        if role == 'user':
+            last_user_ref = item['primary_track_ref']
+        elif role == 'assistant' and last_user_ref and item['primary_track_ref'] != last_user_ref:
+            refs = item['context_track_refs']
+            if item['primary_track_ref'] not in refs:
+                refs.append(item['primary_track_ref'])
+            item['primary_track_ref'] = last_user_ref
+            item['routing_role'] = 'bridge'
     update_by_ref = normalize_track_updates(raw_updates, used_refs, existing)
 
     new_refs = sorted(

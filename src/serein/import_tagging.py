@@ -41,7 +41,13 @@ def tagging_output(response):
         raise ValueError('模型没有返回可用的文本结果')
     # Accept a complete JSON code block, never guess JSON from surrounding prose.
     fenced=re.fullmatch(r'\s*```(?:json)?\s*\n(.*?)\n\s*```\s*',content,re.S|re.I)
-    result=json.loads(fenced[1] if fenced else content)
+    text=fenced[1] if fenced else content
+    try:
+        result=json.loads(text)
+    except json.JSONDecodeError:
+        start=text.find('{');end=text.rfind('}')
+        if start<0 or end<=start:raise
+        result=json.loads(text[start:end+1])
     if not isinstance(result,dict):raise ValueError('模型结果必须是 JSON 对象')
     return result
 

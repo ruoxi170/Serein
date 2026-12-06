@@ -20,8 +20,6 @@ async def lifespan(application):
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks,return_exceptions=True)
-        from .recall.lifecycle import close_monitors
-        close_monitors(application.settings.database)
 
 
 async def index_job(settings):

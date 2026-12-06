@@ -21,7 +21,7 @@ from ..model_runtime import request_for, AnthropicStream, complete, UpstreamErro
 from ..core.store import digest, encode, Conflict
 from .. import chat_resume
 from ..chat_observation import ChatObservation, recall_summary
-from ..chat_archive import prepare_turn, archive_turn, archive_user_turn
+from ..chat_archive import prepare_turn, archive_turn, archive_user_turn, reconcile_window
 from .responses import ResponseInput, assistant_output, previous_tool_turn, remember_tool_turn, response_stream
 
 
@@ -151,6 +151,8 @@ def routes(settings, services, auth):
     @router.post('/v1/responses')
     async def chat(body: dict, request: Request, background_tasks: BackgroundTasks, x_serein_window_id: str = Header(default=''),
                    x_ombre_session_id: str = Header(default='')):
+        if not x_serein_window_id:
+            x_serein_window_id = (request.query_params.get('window') or '').strip()[:200]
         observation = ChatObservation(settings.database)
         responses = request.url.path.endswith('/responses')
         try:
@@ -190,7 +192,13 @@ def routes(settings, services, auth):
         explicit_window = next((str(value).strip() for value in
             (options.get('window_id'), x_serein_window_id, x_ombre_session_id)
             if value is not None and str(value).strip()), '')
-        window_id = explicit_window or (native.conversation_id if native else None) or 'main'
+        if explicit_window:
+            window_id = explicit_window
+        elif native and native.conversation_id:
+            window_id = native.conversation_id
+        else:
+            _m = str(body.get('model') or '')
+            window_id = 'main-v4' if ('v4' in _m or 'pro' in _m.lower()) else 'main'
         if len(window_id)>200:
             raise HTTPException(400, 'Window ID must be at most 200 characters')
         context.operit_context_rewrite_enabled = state['upstream']['operit_enabled']
@@ -206,6 +214,8 @@ def routes(settings, services, auth):
             raise HTTPException(400, 'Select an OpenAI-compatible upstream that supports /v1/responses')
         history_prefix = (body.get('previous_response_id') or '') if responses else ''
         archive_input = prepare_turn(window_id, incoming, history_prefix=history_prefix)
+        if archive_input:
+            reconcile_window(settings, window_id, incoming)
         if responses and (native.tool_submission or not archive_input):
             archive_input = previous_tool_turn(settings.database,model,window_id,body,native.items) or archive_input
         image_context = ''
@@ -311,7 +321,7 @@ def routes(settings, services, auth):
                 cooldown = list(dict.fromkeys([*recent, *delivered_ids]))
                 result = await asyncio.to_thread(services.recall, query, method='semantic', mode='surface',
                     min_cosine=-1, limit=2, user_utterance=True,
-                    delivered_ids=cooldown, deadline_at=time.monotonic()+30)
+                    delivered_ids=cooldown, deadline_at=time.monotonic()+90)
                 recalled = result.get('context','')
                 selected = result.get('selected_refs',[]) if recalled else []
                 summary = recall_summary(result)
@@ -410,6 +420,24 @@ def routes(settings, services, auth):
             if not responses:
                 completed(message)
             return JSONResponse(result,headers=headers_out,background=background_tasks)
+        try:
+            import hashlib as _h, json as _j, time as _t
+            _msgs = body.get('messages') or []
+            _sys = chr(10).join(str(m.get('content') or '') for m in _msgs if isinstance(m, dict) and m.get('role') == 'system')
+            _rec = {'ts': round(_t.time(), 1), 'window': window_id, 'model': model.get('model'),
+                    'sys_chars': len(_sys), 'sys_hash': _h.sha256(_sys.encode('utf-8', 'replace')).hexdigest()[:16],
+                    'total_chars': sum(len(str(m.get('content') or '')) for m in _msgs if isinstance(m, dict)),
+                    'head': _sys[:200], 'tail': _sys[-200:],
+                    'msgs': [{'r': str(_m.get('role') or ''), 'n': len(str(_m.get('content') or '')),
+                              'h': _h.sha256(str(_m.get('content') or '').encode('utf-8','replace')).hexdigest()[:8]}
+                             for _m in _msgs if isinstance(_m, dict)]}
+            import os as _os
+            if _os.path.exists('/data/sysdebug.jsonl') and _os.path.getsize('/data/sysdebug.jsonl') > 5*1024*1024:
+                _os.replace('/data/sysdebug.jsonl', '/data/sysdebug.jsonl.1')
+            with open('/data/sysdebug.jsonl', 'a', encoding='utf-8') as _f:
+                _f.write(_j.dumps(_rec, ensure_ascii=False) + chr(10))
+        except Exception:
+            pass
         url,headers,payload = request_for(model,body,window_id=window_id,**upstream_session)
         client = httpx.AsyncClient(timeout=120,follow_redirects=False)
         try:
@@ -445,6 +473,13 @@ def routes(settings, services, auth):
                         if event.get('type')=='message_stop':finished=True;break
                         event=converter.convert(event)
                         if event is None:continue
+                    if isinstance(event.get('usage'),dict) and event['usage']:
+                        try:
+                            import time as _t, json as _j
+                            with open('/data/usage.jsonl','a',encoding='utf-8') as _f:
+                                _f.write(_j.dumps({'ts':_t.time(),'model':model.get('model'),'window':window_id,'usage':event['usage']},ensure_ascii=False)+'\n')
+                        except Exception:
+                            pass
                     if event.get('error'):failed=True
                     for choice in event.get('choices',[]):
                         if choice.get('index',0)==0:

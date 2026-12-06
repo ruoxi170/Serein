@@ -252,11 +252,12 @@ class RecallPatch(BaseModel):
     cooldown_mode: Literal['rounds', 'hours'] | None = None
     cooldown_rounds: int | None = Field(default=None, ge=1, le=10000, strict=True)
     cooldown_hours: int | None = Field(default=None, ge=1, le=10000, strict=True)
+    max_cards: int | None = Field(default=None, ge=1, le=100, strict=True)
 
     @field_validator('direct_threshold', 'body_candidate_threshold', 'cue_candidate_threshold',
                      'direct_pool_limit', 'passages_enabled', 'passage_min_chars',
                      'embedding_batch_size', 'embedding_concurrency', 'index_catch_up',
-                     'cooldown_mode', 'cooldown_rounds', 'cooldown_hours', mode='before')
+                     'cooldown_mode', 'cooldown_rounds', 'cooldown_hours', 'max_cards', mode='before')
     @classmethod
     def reject_null(cls, value):
         if value is None: raise ValueError('Recall settings cannot be null')
@@ -451,7 +452,7 @@ def routes(settings, auth):
                 ('direct_threshold','body_candidate_threshold','cue_candidate_threshold',
                  'direct_pool_limit','passages_enabled','passage_min_chars',
                  'embedding_batch_size','embedding_concurrency','index_catch_up',
-                 'cooldown_mode','cooldown_rounds','cooldown_hours')},
+                 'cooldown_mode','cooldown_rounds','cooldown_hours','max_cards')},
                 'memory_ready': status['ready'], 'memory_status':status,
                 'index_status':index_status(settings.database)}
 

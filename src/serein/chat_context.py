@@ -472,7 +472,8 @@ class ClientContext:
                 snapshot_key[:12],
                 source_message_count,
             )
-            return snapshot_key, snapshot
+            refreshed = _refresh_live_context(snapshot.get("prepared_messages") or [], incoming_messages)
+            return snapshot_key, {**snapshot, "prepared_messages": refreshed}
         return "", None
 
     def _update_turn_injection_snapshot_after_assistant(
@@ -1641,3 +1642,66 @@ class ClientContext:
             return
         target["type"] = detail_type
         target["data"] = str(target.get("data") or "") + str(detail.get("data") or "")
+
+
+_LIVE_BLOCKS = {'【当前时间】': ['【当前电量】', '【当前天气】'],
+                '【当前电量】': ['【当前天气】'],
+                '【手环】': ['【今日】', '【昨日】']}
+
+def _live_text(message):
+    content = message.get('content')
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return '\n'.join(part.get('text', '') for part in content if isinstance(part, dict))
+    return ''
+
+def _live_block(text, name):
+    start = text.find(name)
+    if start < 0:
+        return None
+    ends = [text.find(mark, start) for mark in _LIVE_BLOCKS[name]]
+    ends = [value for value in ends if value > start]
+    stop = min(ends) if ends else len(text)
+    return text[start:stop].strip()
+
+def _refresh_live_context(prepared_messages, incoming_messages):
+    """Replace time, battery and band lines with the client's newest values."""
+    try:
+        fresh = {}
+        for message in reversed(incoming_messages or []):
+            text = _live_text(message)
+            if '【当前时间】' not in text:
+                continue
+            for name in _LIVE_BLOCKS:
+                block = _live_block(text, name)
+                if block:
+                    fresh[name] = block
+            break
+        if not fresh:
+            return prepared_messages
+        changed = {'value': False}
+        def fix(text):
+            for name, value in fresh.items():
+                current = _live_block(text, name)
+                if current is None or current == value:
+                    continue
+                text = text.replace(current, value, 1)
+                changed['value'] = True
+            return text
+        out = []
+        for message in prepared_messages:
+            content = message.get('content')
+            if isinstance(content, str) and '【当前时间】' in content:
+                out.append({**message, 'content': fix(content)})
+            elif isinstance(content, list):
+                out.append({**message, 'content': [
+                    ({**part, 'text': fix(part['text'])} if isinstance(part, dict) and isinstance(part.get('text'), str) else part)
+                    for part in content]})
+            else:
+                out.append(message)
+        if changed['value']:
+            logger.info('Gateway refreshed live context lines in reused snapshot')
+        return out
+    except Exception:
+        return prepared_messages

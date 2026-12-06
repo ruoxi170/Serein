@@ -27,7 +27,7 @@ def validate_cues(raw,names):
     blocked=[*forbidden_names(names),'User','AI']
     result=[]
     for cue in raw:
-        if not isinstance(cue,str) or not 2<=len(cue.strip())<=60:raise ValueError('cue 长度或格式错误')
+        if not isinstance(cue,str) or not 2<=len(cue.strip())<=60:continue
         cue=cue.strip()
         rejected=False
         for name in blocked:
@@ -37,6 +37,6 @@ def validate_cues(raw,names):
                 rejected=True;break
         if rejected:continue
         if cue not in result:result.append(cue)
-    if len(result)>6:raise ValueError('cues 过多')
+    if len(result)>6:result=result[:6]
     return result
 

@@ -1,6 +1,7 @@
 """Unfinished work stays out of memory and reserves its originals until settled."""
 from copy import deepcopy
 import json
+import re
 from uuid import uuid4
 
 from ..core.store import Store, Conflict, encode, now
@@ -24,10 +25,7 @@ def retain_legacy_batches(conn):
     from . import pipeline as p
     revision=p.runtime_revision()
     for row in conn.execute("""SELECT * FROM pipeline_batches
-        WHERE (status IN ('pending','routing_only','retry_wait','needs_repair')
-               OR (status IN ('paused_failure','waiting_materials') AND
-                   (json_extract(input_json,'$.isolation_parent') IS NOT NULL
-                    OR json_extract(input_json,'$.isolated_groups') IS NOT NULL)))
+        WHERE status IN ('pending','routing_only','retry_wait','needs_repair')
           AND (status<>'needs_repair' OR COALESCE(json_extract(result_json,'$.repair_kind'),'')<>'runtime_contract')
           AND (json_extract(input_json,'$.contract') IS NULL OR json_extract(input_json,'$.contract')<>?
                OR json_extract(input_json,'$.runtime_revision') IS NULL OR json_extract(input_json,'$.runtime_revision')<>?)""",
@@ -35,9 +33,9 @@ def retain_legacy_batches(conn):
         detail={'status':'needs_repair','batch_id':row['id'],'scope':row['scope'],'repair_kind':'runtime_contract',
                 'reason':'版本已更新，旧任务原话与输出已保留；可按当前设置重新整理或预览拆批。',
                 'note':'其他聊天可继续，旧任务不会自动重发。'}
-        if row['status']=='needs_repair' or row['result_json']:detail['previous_result']=json.loads(row['result_json'] or '{}')
+        if row['status']=='needs_repair':detail['previous_result']=json.loads(row['result_json'] or '{}')
         conn.execute("UPDATE pipeline_batches SET status='needs_repair',result_json=? WHERE id=?",(encode(detail),row['id']))
-    for row in conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status IN ('needs_repair','paused_failure','waiting_materials') AND json_extract(b.input_json,'$.isolated_groups') IS NULL AND NOT EXISTS (SELECT 1 FROM pipeline_pending_materials pm WHERE pm.batch_id=b.id)").fetchall():
+    for row in conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status IN ('needs_repair','paused_failure','waiting_materials') AND NOT EXISTS (SELECT 1 FROM pipeline_pending_materials pm WHERE pm.batch_id=b.id)").fetchall():
         data=json.loads(row['input_json'])
         ids=[m['id'] for m in data.get('messages',data.get('routing_messages',[]))
              if not conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone()]
@@ -71,7 +69,7 @@ def retain(conn, batch, data, source_ids, reason, *, publish_routes=True):
         (batch['id'],batch['scope'],kind,encode(ids),str(reason)[:1000],now()))
 
 
-def park(database,batch,error,*,group_local_failure=False):
+def park(database,batch,error):
     from . import pipeline as p
     with Store(database) as store,store.transaction(immediate=True):
         row=store.conn.execute('SELECT * FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()
@@ -82,7 +80,6 @@ def park(database,batch,error,*,group_local_failure=False):
         previous=json.loads(row['result_json'] or '{}')
         result={key:previous[key] for key in ('job_id','failures') if key in previous}
         result.update({'status':'retained','batch_id':batch['id'],'reason':str(error)[:1000],
-                'group_local_failure':group_local_failure,
                 'pending':len(ids),'note':'材料及最后错误输出已保留在待处理区，不再自动重复请求。'}
         )
         store.conn.execute("UPDATE pipeline_batches SET status='waiting_materials',result_json=? WHERE id=?",(encode(result),batch['id']))
@@ -103,16 +100,6 @@ def source_locator(messages):
                                'chars':len(longest.get('content','')),'preview':longest.get('content','')[:160]}}
 
 
-def resume_requires_replan(conn,row,data,ids):
-    # A completed cut that parked every original before Writer would be replayed verbatim.
-    if row['batch_status']!='done' or row['kind']!='writing' or row['status']!='open':
-        return False
-    if not ids or ids!={m['id'] for m in data.get('messages',[])}:
-        return False
-    return conn.execute("SELECT 1 FROM pipeline_jobs WHERE batch_id=? AND role GLOB 'event_writer:*' LIMIT 1",
-                        (row['batch_id'],)).fetchone() is None
-
-
 def entries(conn, *, limit=100):
     rows=conn.execute('''SELECT pm.*,b.input_json,b.status AS batch_status FROM pipeline_pending_materials pm
         JOIN pipeline_batches b ON b.id=pm.batch_id ORDER BY CASE WHEN pm.status IN ('open','running') THEN 0 ELSE 1 END,pm.id DESC LIMIT ?''',(limit,)).fetchall()
@@ -120,13 +107,11 @@ def entries(conn, *, limit=100):
     for row in rows:
         data=json.loads(row['input_json']);ids=json.loads(row['source_ids_json'])
         cards=data.get('routing_result',{}).get('tracks',data.get('tracks',[]))
-        pending_ids=set(ids)
-        source=[m for m in data.get('routing_messages',[]) if m['id'] in pending_ids]
+        source=[m for m in data.get('routing_messages',[]) if m['id'] in ids]
         attempt=last_attempt(conn,row['batch_id'],data,compact=True)
         result.append({key:row[key] for key in ('id','batch_id','scope','status','kind','reason','updated_at')} |
             {'source_ids':ids,'originals':len(ids),'original_chars':sum(len(m['content']) for m in source),
              'locator':source_locator(source),'batch_status':row['batch_status'],
-             'resume_requires_replan':resume_requires_replan(conn,row,data,pending_ids),
              'can_skip':row['batch_status'] in ('pending','paused_failure','retry_wait','routing_only','needs_repair','waiting_materials'),
              'summary':'；'.join(str(c.get('subject',''))+': '+str(c.get('throughline','')) for c in cards)[:240],
              'last_attempt':dict(attempt) if attempt else None,
@@ -275,30 +260,18 @@ def resume(database,pending_id,*,replan=False):
         row=store.conn.execute("SELECT pm.*,b.input_json,b.status AS batch_status,b.rowid AS queue_order,b.result_json AS previous_result FROM pipeline_pending_materials pm JOIN pipeline_batches b ON b.id=pm.batch_id WHERE pm.id=? AND pm.status='open'",(pending_id,)).fetchone()
         if row is None:raise Conflict('待办已被领取或完成，请刷新')
         data=json.loads(row['input_json']);ids=set(json.loads(row['source_ids_json']))
-        if data.get('isolation_parent') and replan and row['batch_status']!='done':
-            from .pipeline_groups import detach_for_recovery
-            detach_for_recovery(store,row['batch_id'])
-            data=json.loads(store.conn.execute('SELECT input_json FROM pipeline_batches WHERE id=?',(row['batch_id'],)).fetchone()[0])
-        if not replan and resume_requires_replan(store.conn,row,data,ids):
-            raise Conflict('这批切分已完成，原话全部暂缓，没有待补写的 Event。可以等待后续材料，或选择“重新切分，保留归线”。')
         if data.get('runtime_revision')!=p.runtime_revision() and not replan:raise Conflict('版本已变化，请选择重新切分，不复用旧执行计划')
         from .pipeline_recovery import _message_key
-        frozen={m['id']:_message_key(m) for m in data.get('routing_messages',[]) if m['id'] in ids}
-        originals=store.conn.execute('''SELECT r.*, rp.raw_id AS settled_id FROM raw_events r
-            LEFT JOIN raw_processing rp ON rp.raw_id=r.id WHERE r.id IN (SELECT value FROM json_each(?))''',
-            (row['source_ids_json'],))
-        checked=set()
-        for raw in originals:
-            if frozen.get(raw['id'])!=_message_key(p.message(raw)):raise Conflict('待处理原话已变化')
-            if raw['settled_id'] is not None:raise Conflict('待处理原话已结算，不能重复写作')
-            checked.add(raw['id'])
-        if checked!=ids:raise Conflict('待处理原话已变化')
+        for m in data.get('routing_messages',[]):
+            if m['id'] not in ids:continue
+            raw=store.conn.execute('SELECT * FROM raw_events WHERE id=?',(m['id'],)).fetchone()
+            if raw is None or _message_key(p.message(raw))!=_message_key(m):raise Conflict('待处理原话已变化')
+            if store.conn.execute('SELECT 1 FROM raw_processing WHERE raw_id=?',(m['id'],)).fetchone():raise Conflict('待处理原话已结算，不能重复写作')
         batch_id=row['batch_id']
         data['resume_pending_id']=pending_id
         if row['batch_status']=='done' or replan:
             new_id='pipeline:'+uuid4().hex
             fresh=deepcopy(data);fresh.pop('task_snapshot_compacted',None)
-            fresh.pop('isolation_parent',None);fresh.pop('isolation_group_id',None)
             fresh.setdefault('queue_order',row['queue_order'])
             fresh['pending_previous_batch_id']=batch_id
             fresh['messages']=[m for m in data.get('messages',data['routing_messages']) if m['id'] in ids]
@@ -308,24 +281,18 @@ def resume(database,pending_id,*,replan=False):
             fresh.pop('components',None)
             if fresh.get('routing_result'):fresh['components']=p.components(database,fresh,fresh['routing_result'])
             store.conn.execute("INSERT INTO pipeline_batches(id,scope,input_json,status) VALUES (?,?,?,'pending')",(new_id,row['scope'],encode(fresh)))
-            # Partial components need Curator again, but reuse the accepted Router snapshot.
-            if not replan:
-                old_components={p._component_signature([old]):(idx,old) for idx,old in enumerate(data.get('components',[]))}
-                for new_index,component in enumerate(fresh.get('components',[])):
-                    match=old_components.get(p._component_signature([component]))
-                    if match is None:continue
-                    old_index,old=match
+            # Copy only entire unchanged components. Partial components need
+            # Curator again, but always reuse the accepted Router snapshot.
+            for new_index,component in enumerate(fresh.get('components',[])):
+                for old_index,old in enumerate(data.get('components',[])):
+                    if replan or p._component_signature([component])!=p._component_signature([old]):continue
                     fresh['components'][new_index]=deepcopy(old)
-                    jobs=store.conn.execute('''SELECT role,request_json,output_json FROM pipeline_jobs
-                        WHERE batch_id=? AND (role IN (?,?) OR role GLOB ?) ORDER BY rowid''',
-                        (batch_id,f'event_curator:{old_index}',f'event_curator:{old_index}:context',f'event_writer:{old_index}:*'))
-                    for job in jobs:
+                    for job in store.conn.execute('SELECT * FROM pipeline_jobs WHERE batch_id=? ORDER BY rowid',(batch_id,)).fetchall():
+                        if not re.match(rf'^(?:event_curator:{old_index}(?::context)?$|event_writer:{old_index}:)',job['role']):continue
                         req=json.loads(job['request_json']);req['batch_id']=new_id
                         role=job['role'].replace(':'+str(old_index),':'+str(new_index),1)
                         output=job['output_json']
-                        if output:
-                            receipt=json.loads(output)
-                            if receipt.get('evidence_sufficient') is False or '_host_curator_omission' in receipt:output=None
+                        if output and (json.loads(output).get('evidence_sufficient') is False or '_host_curator_omission' in json.loads(output)):output=None
                         store.conn.execute('INSERT INTO pipeline_jobs VALUES (?,?,?,?,?)',(new_id+':'+role,new_id,role,encode(req),output))
             store.conn.execute('UPDATE pipeline_batches SET input_json=? WHERE id=?',(encode(fresh),new_id))
             if row['batch_status']!='done':
@@ -341,9 +308,6 @@ def resume(database,pending_id,*,replan=False):
                     store.conn.execute('UPDATE pipeline_jobs SET output_json=NULL WHERE id=?',(job['id'],))
         store.conn.execute('DELETE FROM pipeline_job_failures WHERE job_id IN (SELECT id FROM pipeline_jobs WHERE batch_id=? AND output_json IS NULL)',(batch_id,))
         store.conn.execute("UPDATE pipeline_pending_materials SET status='running',updated_at=? WHERE id=?",(now(),pending_id))
-        if data.get('isolation_parent'):
-            store.conn.execute("UPDATE pipeline_batches SET status='pending',result_json=NULL WHERE id=? AND status='paused_failure'",
-                               (data['isolation_parent'],))
         return {'status':'resumed','batch_id':batch_id}
 
 

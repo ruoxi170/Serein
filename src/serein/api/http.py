@@ -193,6 +193,8 @@ def create_app(settings, *, token: str, live: bool=False, token_file: Path | Non
         app.include_router(migration_routes(settings,auth))
         from .settings import routes as settings_routes
         app.include_router(settings_routes(settings, auth))
+        from .usage_page import usage_page_routes
+        app.include_router(usage_page_routes())
         from .chat import routes as model_routes
         app.include_router(model_routes(settings, services, auth))
         from .host import routes as host_routes

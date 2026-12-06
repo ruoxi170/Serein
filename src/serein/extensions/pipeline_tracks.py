@@ -80,6 +80,11 @@ def load_tracks(store, source, session, before_id, message, *, lookback_days=3):
         match=re.fullmatch(r'session_(.+)_track_[0-9]+',card['track_id'])
         card.setdefault('origin_session_id',match[1] if match else row['scope'])
         original=message(anchor[1])
+        _a=card.get('recent_source_message_ids')
+        if isinstance(_a,list) and _a and not any(type(k) is int and store.conn.execute('SELECT 1 FROM raw_events WHERE id=?',(k,)).fetchone() for k in _a):
+            _a=[original['id']];card['recent_source_message_ids']=_a  # 锚点全失效则用路由重算的最近turn自愈
+        if isinstance(_a,list) and any(type(k) is int and k>=before_id for k in _a):
+            continue
         try:assert_before(store,[card],before_id);bounded=True
         except ValueError:bounded=False
         # Never re-anchor prose that has read material beyond this routing start.

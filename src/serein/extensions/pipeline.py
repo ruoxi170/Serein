@@ -30,7 +30,6 @@ _RUNTIME_CONTRACT_FILES = (
     'pipeline.py', 'pipeline_latest.py', 'pipeline_audit.py', 'pipeline_images.py',
     'pipeline_rules.py', 'pipeline_continuity.py', 'pipeline_materials.py',
     'pipeline_admission.py', 'pipeline_recovery.py', 'pipeline_limits.py', 'pipeline_tracks.py', 'pipeline_pending.py',
-    'pipeline_groups.py',
 )
 
 
@@ -46,21 +45,6 @@ def runtime_revision():
 
 class PausedBatch(ValueError):
     pass
-
-
-class StageOutputError(ValueError):
-    """Verified group-local model output validation, never storage/transport."""
-
-
-def validate_model_output(request, output):
-    try:
-        return validate(request, output)
-    except latest.CuratorCoverageError:
-        raise
-    except ValueError as error:
-        if request['role'] in ('event_curator', 'event_writer') and not request.get('transcription_only'):
-            raise StageOutputError(str(error)) from error
-        raise
 
 
 class PromptLimitError(ValueError):
@@ -93,10 +77,10 @@ def initialize(database):
         initialize_recovery(store.conn)
         with store.transaction(immediate=True):
             pending_materials.initialize(store.conn)
-            from ..imports import archive_imported_originals
-            archive_imported_originals(store.conn)
         from ..image_transcription import initialize_failures
         initialize_failures(store.conn)
+        from ..imports import archive_imported_originals
+        archive_imported_originals(store.conn)
         # Imported history uses a compact upload boundary rather than thousands
         # of per-message raw_processing rows. Retire only unfinished frozen plans
         # that crossed one of those explicit boundaries.
@@ -191,7 +175,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
     current=(clock or datetime.now(timezone.utc)).astimezone(TZ)
     watermark=current if include_recent else current.replace(hour=3,minute=0,second=0,microsecond=0)
     if not include_recent and current<watermark:return None
-    cutoff=watermark-timedelta(minutes=20)
+    cutoff=watermark-timedelta(minutes=5 if include_recent else 20)
     with Store(database) as store,store.transaction(immediate=True):
         held_scopes={row['scope'] for row in store.conn.execute(
             "SELECT scope FROM pipeline_batches WHERE status IN ('needs_repair','paused_failure','retry_wait','routing_only')")}
@@ -205,8 +189,6 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
         old=store.conn.execute("SELECT b.* FROM pipeline_batches b WHERE b.status='pending' AND "+SCOPE_HEAD+" ORDER BY "+QUEUE_ORDER+" LIMIT 1").fetchone()
         if old:
             old_data=json.loads(old['input_json'])
-            if old_data.get('isolated_groups'):
-                return dict(old)
             if old_data.get('resume_pending_id'):
                 return dict(old)  # Only explicit rebatching may replace retained material frames.
             if old_data.get('rebatch_of'):
@@ -319,7 +301,7 @@ def new_batch(database,include_recent,clock=None,*,retry_repair=False):
                         tracks=[];ordinal=track_state.next_ordinal(scope,[{'track_id':row[0]} for row in store.conn.execute('SELECT id FROM pipeline_tracks')])
                         routing_error=str(error)
                 recent=[task_message(row) for row in store.conn.execute('SELECT * FROM raw_events WHERE source=? AND session_id=? AND id<? AND julianday(created_at)<=julianday(?) ORDER BY id DESC LIMIT 6',(source,session,eligible[0]['id'],eligible[0]['created_at']))][::-1]
-                data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat()}
+                data={'contract':CONTRACT,'runtime_revision':runtime_revision(),'input_policy':policy,'messages':stable,'parked':parked,'routing_messages':eligible,'tracks':tracks,'next_track_ordinal':ordinal,'scope':scope,'source':source,'recent':recent,'day':watermark.date().isoformat(),'settlement_watermark':watermark.isoformat(),'manual_settle':bool(include_recent)}
                 if routing_error:data['routing_evidence_error']=routing_error
                 key='pipeline:'+digest(encode(data))
                 existing=store.conn.execute('SELECT status FROM pipeline_batches WHERE id=?',(key,)).fetchone()
@@ -582,7 +564,8 @@ async def route_batch(database,batch,data,runner):
         bounded={**data,'routing_messages':block,'tracks':track_state.parked(cards),'next_track_ordinal':ordinal,'recent':router_recent(prior,block)}
         prompt_batch={**batch,'input_json':encode(bounded)}
         with Store(database,read_only=True) as store:
-            track_state.assert_before(store,cards,block[0]['id'],routed_ids=routed_ids)
+            if not data.get('manual_settle'):
+                track_state.assert_before(store,cards,block[0]['id'],routed_ids=routed_ids)
         request=request_for(database,prompt_batch,'track_router')
         output=await job(database,batch,request,f'track_router:{index}',runner)
         block=_router_prefix(data,request,cursor)
@@ -1282,7 +1265,7 @@ def _submit(database,job_id,output):
         if existing_output!=encoded_output:raise Conflict('This job already has a different result')
         return {'status':'unchanged','job_id':job_id}
     try:
-        validate_model_output(request,output)
+        validate(request,output)
     except latest.CuratorCoverageError as error:
         record_attempt(database,job_id,encode(output),str(error))
         if curator_omission_attempts(database,job_id)<2:
@@ -1352,10 +1335,6 @@ def fail_stage(database,batch,job_id,error,*,pause_reason=None):
 def retry_batch(database,batch_id):
     initialize(database)
     with Store(database,read_only=True) as store:
-        parent=store.conn.execute("SELECT 1 FROM pipeline_batches WHERE id=? AND json_extract(input_json,'$.isolated_groups') IS NOT NULL",(batch_id,)).fetchone()
-        if parent:
-            from .pipeline_groups import retry_parent
-            return retry_parent(database,batch_id)
         retained=store.conn.execute("SELECT id FROM pipeline_pending_materials WHERE batch_id=? AND status='open' AND EXISTS (SELECT 1 FROM pipeline_batches WHERE id=? AND status='waiting_materials')",(batch_id,batch_id)).fetchone()
     if retained:return pending_materials.resume(database,retained['id'])
     with Store(database) as store,store.transaction(immediate=True):
@@ -1483,12 +1462,10 @@ async def job(database,batch,request,key,runner):
                     {'messages':[{'role':'system','content':request['rules']},{'role':'user','content':content}],
                      'response_format':{'type':'json_object'}}),timeout=policy['timeout_seconds']+20)
                 received=True
+                if not isinstance(response,dict) or 'choices' not in response:
+                    raise ValueError('response_missing_choices: '+str(response)[:800])
                 choice=response['choices'][0]
-                raw=choice['message'].get('content')
-                if raw is None:raw=''
-                if not isinstance(raw,str):
-                    raw=encode(raw)
-                    raise ValueError('上游返回的 message.content 不是文本，无法读取阶段结果。')
+                raw=choice['message'].get('content') or ''
                 if not str(raw).strip():
                     usage=response.get('usage') or {}
                     details=usage.get('completion_tokens_details') or {}
@@ -1500,15 +1477,8 @@ async def job(database,batch,request,key,runner):
                         if reasoning_tokens is not None:
                             suffix+=f'，其中思考使用 {reasoning_tokens} tokens'
                     raise ValueError('模型未返回最终 JSON 内容'+suffix)
-                try:
-                    decoded=json.loads(raw)
-                except json.JSONDecodeError as error:
-                    reason=f'模型回复的 JSON 在第 {error.lineno} 行、第 {error.colno} 列无法解析'
-                    if choice.get('finish_reason')=='length':
-                        reason+='，上游报告输出长度已达上限'
-                    raise ValueError(reason+'。') from error
-                output=prepare_stage_output(request,decoded)
-                validate_model_output(request,output)
+                output=prepare_stage_output(request,json.loads(raw))
+                validate(request,output)
                 record_attempt(database,identifier,raw,model=model['model'],prompt_chars=prompt_chars)
                 break
             except Exception as error:
@@ -1765,9 +1735,6 @@ def settle(database,batch,data,routed,plans):
             'missing_images':[entry for component,_,_ in plans for entry in component.get('missing_images',[])],
             'task_snapshot_compacted':True}
     remaining={m['id'] for m in data['messages']}-set(processed)
-    if data.get('isolation_parent'):
-        result['isolation_receipt']={'parent':data['isolation_parent'],'group_id':data['isolation_group_id'],
-                                     'source_ids':sorted(m['id'] for m in data['messages'])}
     result['retained_materials']=bool(remaining)
     compacted_input=encode(data if remaining else compact_batch_snapshot(data))
     with Store(database,read_only=True) as store:
@@ -1796,19 +1763,8 @@ def settle(database,batch,data,routed,plans):
             reasons = [f'本轮尚有 {len(remaining)} 条原话未结算']
             if remaining & deferred:
                 reasons.append(f'{len(remaining & deferred)} 条原话在切分阶段暂缓')
-            for _,plan,_ in plans:
-                for receipt in plan.get('admission_receipts',[]):
-                    if receipt['disposition']=='defer' and remaining.intersection(receipt['source_ids']):
-                        explanation=('普通交流轮次门槛：仍有原话在等回复' if receipt['waiting_reply'] else
-                                     f"普通交流轮次门槛：当前 {receipt['rounds']} 轮完整交流，需要 {receipt['minimum']} 轮")
-                        if explanation not in reasons:reasons.append(explanation)
             insufficient = {mid for _, _, results in plans for event, written in results
-                            if not written['evidence_sufficient'] and not written.get('no_new_sources') for mid in event['source_message_ids']}
-            covered={mid for entry in result['no_new_source_deferrals'] for mid in entry['defer_source_message_ids']}
-            covered.update(mid for _,_,results in plans for event,written in results
-                           if written.get('no_new_sources') for mid in event['source_message_ids'])
-            if remaining & covered:
-                reasons.append('已有 Event 已涵盖这些原话，未调用 Writer 追加正文')
+                            if not written['evidence_sufficient'] for mid in event['source_message_ids']}
             if remaining & insufficient:
                 reasons.append(f'Writer 判断涉及 {len(remaining & insufficient)} 条原话的事件证据不足')
             if saved_ids:
@@ -1951,7 +1907,7 @@ async def first_event_writer_pass(database,batch,component,plan,index,runner):
         inherited={key for base in component['base_event_candidates']
                    for key in base['source_message_ids']}
         if event['base_event_ids'] and not (set(event['source_message_ids']) & (stable-inherited)):
-            return event,{'evidence_sufficient':False},{'no_new_sources':True},[]
+            return event,{'evidence_sufficient':False},{'curator_image_transcriptions':[]},[]
         owned=[by_id[key] for key in event['source_message_ids']
                if not event.get('append_only') or key in stable - inherited]
         request=request_for(database,batch,'event_writer',messages=owned,event=event,component=component)
@@ -1980,17 +1936,14 @@ async def first_event_writer_pass(database,batch,component,plan,index,runner):
     return results
 
 
-async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repair=False,_isolated_batch=None):
+async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repair=False):
     initialize(database)
-    batch=_isolated_batch or new_batch(database,include_recent,retry_repair=retry_repair)
+    batch=new_batch(database,include_recent,retry_repair=retry_repair)
     if not batch:return held_result(database) or {'status':'current','note':'No stable dialogue units are ready.'}
     data=json.loads(batch['input_json']);plans=[]
     if data.get('runtime_revision')!=runtime_revision():
         return json.loads(batch['result_json'])
     try:
-        from . import pipeline_groups
-        if data.get('isolated_groups'):
-            return await pipeline_groups.advance(database,batch,data,runner)
         if batch['id'].startswith('route:'):
             frozen=router_jobs(database,batch)
             if batch['status']=='needs_repair' and (data.get('routing_evidence_error') or not frozen
@@ -2021,8 +1974,6 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
             elif _component_signature(data.get('components',[]))!=_component_signature(
                     components(database,data,routed,include_materials=False)):
                 raise RoutingRecoveryError('frozen components disagree with routing snapshot')
-        if pipeline_groups.freeze(database,batch,data):
-            return await pipeline_groups.advance(database,batch,data,runner)
         for index,component in enumerate(data['components']):
             if component.get('base_event_candidate_overflow'):
                 plans.append((component,overflow_plan(component),[]))
@@ -2088,22 +2039,19 @@ async def _advance_frozen(database,*,include_recent=False,runner=None,retry_repa
                             persist_transcriptions(database,reading['curator_image_transcriptions'])
                     request=request_for(database,batch,'event_writer',messages=owned,event=event,component=reading,context_read=True)
                     written=await job(database,batch,request,f'event_writer:{index}:{ordinal}:context',runner)
-                written={key:value for key,value in written.items() if key not in ('result_or_unfinished','no_new_sources')}
-                if request.get('no_new_sources'):written['no_new_sources']=True
+                written={key:value for key,value in written.items() if key!='result_or_unfinished'}
                 written['curator_image_transcriptions']=request.get('curator_image_transcriptions',[])
                 event_results.append((event,written))
             plans.append((component,plan,event_results))
         return settle(database,batch,data,routed,propagate_curator_omission(plans))
-    except PausedBatch as error:
+    except PausedBatch:
         with Store(database,read_only=True) as store:
             reason=json.loads(store.conn.execute('SELECT result_json FROM pipeline_batches WHERE id=?',(batch['id'],)).fetchone()[0]).get('reason','模型重试耗尽')
-        return pending_materials.park(database,batch,reason,group_local_failure=isinstance(error.__cause__,StageOutputError))
+        return pending_materials.park(database,batch,reason)
     except AwaitAgent as wait:return wait.task
     except RoutingRecoveryError as error:return mark_needs_repair(database,batch,error)
     except FactEventSettlementBlockedError as error:return pending_materials.park(database,batch,error)
     except ValueError as error:
-        if data.get('isolated_groups'):
-            raise  # A global child failure is not a failed parent model output.
         with Store(database,read_only=True) as store:
             failures=store.conn.execute('SELECT max(f.failures) FROM pipeline_job_failures f JOIN pipeline_jobs j ON j.id=f.job_id WHERE j.batch_id=?',(batch['id'],)).fetchone()[0] or 0
             job_row=store.conn.execute('SELECT id FROM pipeline_jobs WHERE batch_id=? ORDER BY rowid DESC LIMIT 1',(batch['id'],)).fetchone()
